@@ -23,10 +23,6 @@ const WORLD_UP = new THREE.Vector3(0, 1, 0);
 const DESK_CLEARANCE_Y = 0.98;
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const easeInOutCubic = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
-const smoothish = (a, b, x) => {
-  const u = clamp((x - a) / (b - a), 0, 1);
-  return u * u * (3 - 2 * u);
-};
 
 export function createInteraction({ canvas, camera, scene, screen, controls, lights, meshes, walk = null, reduced, onNeedsRender, backBtn, hintEl, addCleanup, addEventListener, setTimeout: setLifeTimeout, requestFrame }) {
   const S = CONFIG.screen;
@@ -150,12 +146,8 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
     return p;
   }
 
-  function applyTuning(dir, t) {
+  function applyTuning(t) {
     const s = easeInOutCubic(t);
-    // Screen brightness ramps 0.65 -> 1 only near arrival; keep full at idle.
-    if (screen && screen.setBrightness) {
-      screen.setBrightness(dir > 0 ? 0.65 + 0.35 * smoothish(0.65, 1, t) : 1);
-    }
     // Screen spill + desk lamp gently follow the travel.
     if (lights && lights.screenSpill) {
       const f = 1 - 0.45 * Math.sin(Math.PI * s);
@@ -183,7 +175,7 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
     const base = flight.f0 + (flight.f1 - flight.f0) * e;
     camera.fov = flight.dir > 0 ? base + F.fovPullBack * Math.sin(Math.PI * e) : base;
     camera.updateProjectionMatrix();
-    applyTuning(flight.dir, t);
+    applyTuning(t);
     onNeedsRender && onNeedsRender();
     if (t >= 1) finish(flight.dir);
     return true;
@@ -196,13 +188,11 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
     camera.fov = done.f1;
     camera.updateProjectionMatrix();
     if (dir > 0) {
-      // Arrival: brightness full, boot animation, keyboard focus on the DOM.
+      // Keep the desktop continuously on while the camera arrives.
       state = 'SCREEN_ACTIVE';
       setArrivedLights();
-      screen.setBrightness(1);
       screen.setInteractive(true);
       canvas.style.pointerEvents = 'none';
-      if (screen.boot) screen.boot();
     } else {
       // Hand back to orbit with zero lingering damping: set the target, run one
       // controls.update() with damping off, then re-enable. No jump at the seam.
@@ -210,7 +200,6 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
       if (returnToWalk && walk) {
         state = 'IDLE_ORBIT';
         setArrivedLights();
-        screen.setBrightness(1);
         canvas.style.pointerEvents = 'auto';
         walk.resume();
         returnToWalk = false;
@@ -224,7 +213,6 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
       }
       state = 'IDLE_ORBIT';
       setArrivedLights();
-      screen.setBrightness(1);
       canvas.style.pointerEvents = 'auto';
     }
     onNeedsRender && onNeedsRender();
@@ -244,7 +232,6 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
     // fly-in has finished (setInteractive(true) is called on arrival).
     fadeHint(false);
     const fp = focusPose();
-    screen.setBrightness(0.65);
     beginFlight(1, currentPose(), fp, F.duration);
   }
 
@@ -253,7 +240,6 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
     state = 'FLYING_OUT';
     screen.setInteractive(false);
     canvas.style.pointerEvents = 'auto';
-      if (screen.powerOff) screen.powerOff();
     const back = savedOrbit || defaultOrbit();
     beginFlight(-1, currentPose(), {
       pos: back.position,

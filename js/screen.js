@@ -310,7 +310,6 @@ export function createScreen({ webglScene, camera, layer, onNeedsRender }) {
         `<button type="button" class="task-app" data-window-restore><span class="task-app-icon">▤</span><span class="task-app-label">${TITLES[INITIAL_APP]}</span></button>` +
         `<span class="taskbar-spacer"></span><time class="task-clock"><span class="clock-time"></span><span class="clock-date"></span></time>` +
       `</nav>` +
-      `<div class="wipe" aria-hidden="true"></div>` +
       `<div class="scan" aria-hidden="true"></div>` +
       `<div class="glass" aria-hidden="true"></div>` +
     `</div>`;
@@ -382,8 +381,6 @@ export function createScreen({ webglScene, camera, layer, onNeedsRender }) {
   // ------------------------------------------------------------- state
   let active = INITIAL_APP;
   let domInteractive = false;
-  let switching = false;
-  let switchUntil = 0;
   let onExit = null;
 
   function setActive(id) {
@@ -398,13 +395,9 @@ export function createScreen({ webglScene, camera, layer, onNeedsRender }) {
     el.classList.remove('start-open');
     const startButton = el.querySelector('[data-start]');
     if (startButton) startButton.setAttribute('aria-expanded', 'false');
-    switching = true;
-    switchUntil = performance.now() + 360;
     el.setAttribute('data-active', id);
     el.querySelector('.task-app-label').textContent = TITLES[id] || id;
     el.querySelectorAll('[data-page]').forEach((b) => b.classList.toggle('active', b.dataset.page === id));
-    el.classList.add('switching');
-    later(() => el.classList.remove('switching'), 360);
     onNeedsRender && onNeedsRender();
   }
 
@@ -434,22 +427,6 @@ export function createScreen({ webglScene, camera, layer, onNeedsRender }) {
     el.classList.toggle('interactive', !!v);
     el.style.pointerEvents = v ? 'auto' : 'none';
     layer.style.visibility = 'visible';
-  }
-
-  // Fade the whole panel 0..1 (used by the camera transition).
-  function setBrightness(v) {
-    const inner = el.querySelector('.inner');
-    if (inner) inner.style.opacity = String(Math.max(0, Math.min(1, v)));
-  }
-
-  function boot() {
-    el.classList.remove('off');
-    el.classList.add('booted');
-    later(() => el.classList.remove('booted'), 620);
-  }
-  function powerOff() {
-    el.classList.add('off');
-    later(() => { el.classList.remove('off'); onNeedsRender && onNeedsRender(); }, 300);
   }
 
   // In-screen navigation + exit.
@@ -525,10 +502,7 @@ export function createScreen({ webglScene, camera, layer, onNeedsRender }) {
   updateClock();
   const clockTimer = window.setInterval(updateClock, 30000);
 
-  function update(now) {
-    if (switching && now >= switchUntil) { switching = false; el.classList.remove('switching'); }
-    return switching;
-  }
+  function update() { return false; }
 
   // ------------------------------------------------------------- render
   function render() {
@@ -708,7 +682,7 @@ export function createScreen({ webglScene, camera, layer, onNeedsRender }) {
     element: el, hole, display: hole, object3D: obj,
     // World-space quad the DOM overlay is locked to.
     quad: { center: geo.center, right: geo.right, up: geo.up, normal: geo.normal },
-    setActive, setVisible, setInteractive, boot, powerOff, update, render, resize, dispose, project, setBrightness,
+    setActive, setVisible, setInteractive, update, render, resize, dispose, project,
     setOnExit(fn) { onExit = fn; },
     // Calibration API.
     toggleCalibration: () => setCalib(!calibOn),
