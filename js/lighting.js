@@ -1,75 +1,47 @@
 import * as THREE from 'three';
-import { CONFIG, FEATURES } from './config.js';
+import { CONFIG } from './config.js';
 
 // ---------------------------------------------------------------------------
-// Lighting rig. The glb ships with no lights, so we build the whole mood:
-// soft IBL fill + warm key + cool screen spill + a warm desk-lamp spot and
-// one soft grounding light, with baked contact shadows as a low-cost fill.
+// Daylight key and hemisphere light, with the retained desk lamp and gentle
+// monitor fill to keep nearby details legible.
 // ---------------------------------------------------------------------------
-export function setupLights(scene, bounds) {
+export function setupLights(scene, bounds, ground) {
   const L = CONFIG.lights;
   const centre = bounds ? bounds.getCenter(new THREE.Vector3()) : new THREE.Vector3();
 
   const hemi = new THREE.HemisphereLight(L.hemi.sky, L.hemi.ground, L.hemi.intensity);
-  hemi.position.set(0, 3, 0);
+  hemi.position.set(0, 8, 0);
   scene.add(hemi);
 
   const key = new THREE.DirectionalLight(L.key.color, L.key.intensity);
-  key.position.set(...L.key.position);
+  key.position.set(centre.x + L.key.offset[0], centre.y + L.key.offset[1], centre.z + L.key.offset[2]);
   key.target.position.copy(centre);
   scene.add(key, key.target);
-  const grounding = new THREE.DirectionalLight(CONFIG.shadows.groundingColor, CONFIG.shadows.groundingIntensity);
-  grounding.position.set(centre.x - 2.2, centre.y + 3.8, centre.z + 2.6);
-  grounding.target.position.copy(centre);
-  scene.add(grounding, grounding.target);
   if (CONFIG.shadows.enabled) {
     key.castShadow = true;
-    key.shadow.mapSize.set(CONFIG.shadows.groundingMapSize, CONFIG.shadows.groundingMapSize);
+    const mapSize = window.innerWidth < CONFIG.mobileWidth ? CONFIG.shadows.mobileMapSize : CONFIG.shadows.mapSize;
+    key.shadow.mapSize.set(mapSize, mapSize);
     key.shadow.bias = CONFIG.shadows.bias;
     key.shadow.normalBias = CONFIG.shadows.normalBias;
-    key.shadow.radius = 2;
-    fitDirectionalShadowCamera(key, bounds, 0.2);
-
-    grounding.castShadow = true;
-    grounding.shadow.mapSize.set(CONFIG.shadows.groundingMapSize, CONFIG.shadows.groundingMapSize);
-    grounding.shadow.bias = CONFIG.shadows.bias;
-    grounding.shadow.normalBias = CONFIG.shadows.normalBias;
-    grounding.shadow.radius = CONFIG.shadows.radius;
-    fitDirectionalShadowCamera(grounding, bounds, 0.3);
+    key.shadow.radius = CONFIG.shadows.radius;
+    const shadowBounds = bounds ? bounds.clone().expandByScalar(2.8) : null;
+    fitDirectionalShadowCamera(key, shadowBounds, 0.3);
   }
 
-  const fill = new THREE.DirectionalLight(L.fill.color, L.fill.intensity);
-  fill.position.set(...L.fill.position);
-  scene.add(fill);
-
-  // Cool rim from behind/above the chair — reads the silhouette edges.
-  const rim = new THREE.DirectionalLight(L.rim.color, L.rim.intensity);
-  rim.position.set(...L.rim.position);
-  rim.target.position.set(...L.rim.target);
-  scene.add(rim, rim.target);
-
-  // Cool light bleeding off the monitor onto the desk/keyboard.
+  // Gentle screen fill preserves legibility of the physical monitor and desk.
   const s = CONFIG.screen;
   const screenSpill = new THREE.PointLight(L.screenSpill.color, L.screenSpill.intensity, L.screenSpill.distance, 2);
   screenSpill.position.set(s.center[0] + s.normal[0] * 0.25, s.center[1] - 0.18, s.center[2] + s.normal[2] * 0.25);
   scene.add(screenSpill);
 
-  const windowFill = new THREE.PointLight(L.windowFill.color, FEATURES.roomStoryProps ? L.windowFill.intensity : 0, L.windowFill.distance, 2);
-  windowFill.position.set(...L.windowFill.position);
-  scene.add(windowFill);
-
-  // Warm desk lamp.
   const lamp = createLamp(scene);
   const previousBeforeRender = scene.onBeforeRender;
   scene.onBeforeRender = function (...args) {
     if (previousBeforeRender) previousBeforeRender.apply(this, args);
     lamp.update(performance.now() / 1000);
   };
-
-  // Baked contact shadows.
-  const contact = createContactShadows(scene, bounds);
-
-  return { hemi, key, grounding, fill, rim, screenSpill, windowFill, lamp, contact, centre };
+  const contact = createContactShadows(scene, ground);
+  return { hemi, key, screenSpill, lamp, contact, centre };
 }
 
 function fitDirectionalShadowCamera(light, bounds, padding) {
@@ -175,20 +147,10 @@ export function createLamp(scene) {
 
   const spot = new THREE.SpotLight(P.color, 0, P.distance, P.angle, P.penumbra, P.decay);
   spot.name = 'lamp-spot';
-  spot.castShadow = CONFIG.shadows.enabled;
+  spot.castShadow = false;
   spot.position.copy(emitter);
   spot.target.position.copy(aim);
   group.add(spot, spot.target);
-  if (CONFIG.shadows.enabled) {
-    spot.shadow.mapSize.set(CONFIG.shadows.mapSize, CONFIG.shadows.mapSize);
-    spot.shadow.bias = CONFIG.shadows.bias;
-    spot.shadow.normalBias = CONFIG.shadows.normalBias;
-    spot.shadow.radius = CONFIG.shadows.radius;
-    spot.shadow.camera.near = 0.03;
-    spot.shadow.camera.far = P.distance;
-    spot.shadow.camera.fov = THREE.MathUtils.radToDeg(P.angle * 2);
-    spot.shadow.camera.updateProjectionMatrix();
-  }
 
   const glow = new THREE.Sprite(new THREE.SpriteMaterial({
     map: makeGlowTexture(),
@@ -265,30 +227,38 @@ function makeGlowTexture() {
 // ---------------------------------------------------------------------------
 // Baked contact shadows: soft radial-gradient blobs under the desk and chair.
 // ---------------------------------------------------------------------------
-function createContactShadows(scene, bounds) {
-  const y = CONFIG.environment.contactShadow.y;
+function createContactShadows(scene, ground) {
   const opacity = CONFIG.environment.contactShadow.opacity;
   const tex = makeShadowTexture();
 
   const group = new THREE.Group();
   group.name = 'contact-shadows';
 
-  const add = (w, h, cx, cz) => {
+  const raycaster = new THREE.Raycaster();
+  const down = new THREE.Vector3(0, -1, 0);
+  const add = (w, h, cx, cz, alpha = opacity) => {
+    let y = CONFIG.field.groundY;
+    if (ground) {
+      raycaster.set(new THREE.Vector3(cx, 4, cz), down);
+      const hit = raycaster.intersectObject(ground, false)[0];
+      if (hit) y = hit.point.y;
+    }
     const mesh = new THREE.Mesh(
       new THREE.PlaneGeometry(w, h),
       new THREE.MeshBasicMaterial({
-        map: tex, color: 0x000000, transparent: true, opacity,
-        depthWrite: false, side: THREE.DoubleSide,
+        map: tex, color: 0x000000, transparent: true, opacity: alpha,
+        depthTest: true, depthWrite: false, side: THREE.DoubleSide,
       }),
     );
     mesh.rotation.x = -Math.PI / 2;
-    mesh.position.set(cx, y, cz);
-    mesh.renderOrder = -1;
+    mesh.position.set(cx, y + 0.002, cz);
+    mesh.renderOrder = 1;
     group.add(mesh);
   };
 
-  add(2.6, 1.5, -0.02, 0.16);  // desk
-  add(1.6, 1.5, 0.0, 0.72);    // chair
+  add(2.35, 1.3, -0.03, 0.12, 0.2);
+  for (const [x, z] of [[-0.78, -0.12], [-0.78, 0.44], [0.76, -0.12], [0.76, 0.44]]) add(0.5, 0.34, x, z, 0.26);
+  for (const [x, z] of [[0.37, 0.73], [0.12, 1.04], [-0.29, 0.96], [-0.31, 0.52], [0.11, 0.42]]) add(0.3, 0.23, x, z, 0.32);
   scene.add(group);
   return group;
 }
