@@ -30,8 +30,15 @@ export function createControls({ camera, domElement, reduced, onChange }) {
     const m = O.mobile || {};
     controls.minDistance = free ? 0.2 : (mobile && m.minDistance) || O.minDistance;
     controls.maxDistance = free ? 50 : (mobile && m.maxDistance) || O.maxDistance;
-    controls.minPolarAngle = free ? 0 : O.minPolar;
-    controls.maxPolarAngle = free ? Math.PI : O.maxPolar;
+    // Keep the orbiting camera above the field even in the unrestricted debug
+    // orbit. Use the farthest allowed radius, where a downward orbit reaches
+    // its lowest camera height.
+    const groundY = CONFIG.field.groundY;
+    const clearance = 0.03;
+    const ratio = (groundY + clearance - O.target[1]) / controls.maxDistance;
+    const groundSafePolar = Math.acos(THREE.MathUtils.clamp(ratio, -1, 1));
+    controls.minPolarAngle = 0;
+    controls.maxPolarAngle = Math.min(free ? Math.PI : O.maxPolar, groundSafePolar);
     const az = (!free && mobile && m.azimuth) || O.azimuth;
     controls.minAzimuthAngle = az[0] * DEG;
     controls.maxAzimuthAngle = az[1] * DEG;
@@ -74,6 +81,13 @@ export function createControls({ camera, domElement, reduced, onChange }) {
       camera.updateProjectionMatrix();
       controls.update();
     },
-    dispose() { controls.dispose(); },
+    dispose() {
+      controls.removeEventListener('change', onChange);
+      controls.removeEventListener('start', markInput);
+      domElement.removeEventListener('pointerdown', markInput);
+      domElement.removeEventListener('wheel', markInput);
+      domElement.removeEventListener('touchstart', markInput);
+      controls.dispose();
+    },
   };
 }

@@ -28,7 +28,7 @@ const smoothish = (a, b, x) => {
   return u * u * (3 - 2 * u);
 };
 
-export function createInteraction({ canvas, camera, scene, screen, controls, lights, meshes, reduced, onNeedsRender }) {
+export function createInteraction({ canvas, camera, scene, screen, controls, lights, meshes, walk = null, reduced, onNeedsRender, backBtn, hintEl, addCleanup, addEventListener, setTimeout: setLifeTimeout, requestFrame }) {
   const S = CONFIG.screen;
   const F = CONFIG.flyTo;
   const debugMode = new URLSearchParams(location.search).has('debug');
@@ -58,15 +58,13 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
   }
   const spillBase = lights && lights.screenSpill ? lights.screenSpill.intensity : 0;
 
-  const backBtn = document.getElementById('back-btn');
-  const hintEl = document.getElementById('hint');
-
   let state = 'IDLE_ORBIT';
   let hoverTarget = 0;
   let hover = 0;
   let down = null;
   let downHit = false;
   let prevBack = false;
+  let returnToWalk = false;
 
   // ---- camera / target poses --------------------------------------------
   const _lookMat = new THREE.Matrix4();
@@ -203,12 +201,20 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
       setArrivedLights();
       screen.setBrightness(1);
       screen.setInteractive(true);
+      canvas.style.pointerEvents = 'none';
       if (screen.boot) screen.boot();
     } else {
       // Hand back to orbit with zero lingering damping: set the target, run one
       // controls.update() with damping off, then re-enable. No jump at the seam.
       const back = savedOrbit || defaultOrbit();
-      if (controls) {
+      if (returnToWalk && walk) {
+        state = 'IDLE_ORBIT';
+        setArrivedLights();
+        screen.setBrightness(1);
+        canvas.style.pointerEvents = 'auto';
+        walk.resume();
+        returnToWalk = false;
+      } else if (controls) {
         controls.controls.target.copy(back.target);
         const damp = controls.controls.enableDamping;
         controls.controls.enableDamping = false;
@@ -225,17 +231,17 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
   }
 
   // ---- state entries ----------------------------------------------------
-  function enter() {
+  function enter(fromWalk = false) {
     if (state !== 'IDLE_ORBIT') return;
+    returnToWalk = !!fromWalk && !!walk?.active;
     state = 'FLYING_IN';
     downHit = false;
     hoverTarget = 0;
     canvas.style.cursor = 'default';
-    savedOrbit = controls.save();
+    savedOrbit = returnToWalk ? walk.suspendForScreen() : controls.save();
     controls.setEnabled(false);
     // Canvas ignores pointers so the DOM screen gets them, but only once the
     // fly-in has finished (setInteractive(true) is called on arrival).
-    canvas.style.pointerEvents = 'none';
     fadeHint(false);
     const fp = focusPose();
     screen.setBrightness(0.65);
@@ -291,10 +297,10 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
     if (!backBtn) return;
     if (show) {
       backBtn.hidden = false;
-      requestAnimationFrame(() => backBtn.classList.add('show'));
+      requestFrame(() => backBtn.classList.add('show'));
     } else {
       backBtn.classList.remove('show');
-      window.setTimeout(() => { if (!backBtn.classList.contains('show')) backBtn.hidden = true; }, 280);
+      setLifeTimeout(() => { if (!backBtn.classList.contains('show')) backBtn.hidden = true; }, 280);
     }
   }
 
@@ -312,6 +318,7 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
   }
 
   function onPointerMove(e) {
+    if (walk?.active || walk?.transitioning) { hoverTarget = 0; return; }
     if (state !== 'IDLE_ORBIT') { hoverTarget = 0; return; }
     setPointerFromEvent(e);
     hoverTarget = raycastHit() ? 1 : 0;
@@ -319,6 +326,7 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
   }
 
   function onPointerDown(e) {
+    if (walk?.active || walk?.transitioning) return;
     if (state !== 'IDLE_ORBIT') return;
     down = { x: e.clientX, y: e.clientY };
     setPointerFromEvent(e);
@@ -326,6 +334,7 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
   }
 
   function onPointerUp(e) {
+    if (walk?.active || walk?.transitioning) { down = null; return; }
     if (state !== 'IDLE_ORBIT') { down = null; return; }
     if (!down) return;
     const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
@@ -336,30 +345,35 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
     if (wasHit) enter();
   }
 
+  const onPointerLeave = () => { hoverTarget = 0; canvas.style.cursor = 'default'; };
   canvas.addEventListener('pointermove', onPointerMove);
   canvas.addEventListener('pointerdown', onPointerDown);
   canvas.addEventListener('pointerup', onPointerUp);
-  canvas.addEventListener('pointerleave', () => { hoverTarget = 0; canvas.style.cursor = 'default'; });
+  canvas.addEventListener('pointerleave', onPointerLeave);
 
-  window.addEventListener('keydown', (e) => {
+  const onKeyDown = (e) => {
     if (e.key === 'Escape') { onEscape(); return; }
     // ?debug: replay the transition from the keyboard.
     if (debugMode && !e.repeat && (e.key === 't' || e.key === 'T')) {
       if (state === 'IDLE_ORBIT') enter();
       else if (state === 'SCREEN_ACTIVE') exit();
     }
-  });
+  };
+  window.addEventListener('keydown', onKeyDown);
 
   // While zoomed in the canvas ignores pointers, so exit on any click that is
   // not on the screen itself (links/buttons/taskbar keep working).
-  window.addEventListener('pointerup', (e) => {
+  const onGlobalPointerUp = (e) => {
     if (state !== 'SCREEN_ACTIVE') return;
     if (screen.element && screen.element.contains(e.target)) return;
     exit();
-  });
+  };
+  window.addEventListener('pointerup', onGlobalPointerUp);
 
-  if (backBtn) backBtn.addEventListener('click', () => exit());
+  const onBack = () => exit();
+  if (backBtn) backBtn.addEventListener('click', onBack);
   if (screen.setOnExit) screen.setOnExit(() => exit());
+  if (walk?.setOnMonitor) walk.setOnMonitor(() => enter(true));
 
   // ---- debug flight path (?debug): paint the Bezier + endpoints, press T ----
   let dbgGroup = null;
@@ -423,6 +437,11 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
     // Fly the camera when in a tween (also completes it deterministically).
     let changed = tick(now);
 
+    if ((walk?.active || walk?.transitioning) && state === 'IDLE_ORBIT') {
+      hoverTarget = 0;
+      return changed;
+    }
+
     // Hover ease + visual feedback.
     const prevHover = hover;
     hover += (hoverTarget - hover) * 0.15;
@@ -449,6 +468,25 @@ export function createInteraction({ canvas, camera, scene, screen, controls, lig
 
   return {
     enter, exit, update,
+    dispose() {
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('pointerleave', onPointerLeave);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('pointerup', onGlobalPointerUp);
+      backBtn?.removeEventListener('click', onBack);
+      if (screen.setOnExit) screen.setOnExit(null);
+      if (walk?.setOnMonitor) walk.setOnMonitor(null);
+      canvas.style.pointerEvents = 'auto';
+      if (dbgGroup) {
+        scene.remove(dbgGroup);
+        dbgGroup.traverse((object) => {
+          object.geometry?.dispose();
+          for (const material of (Array.isArray(object.material) ? object.material : [object.material])) material?.dispose();
+        });
+      }
+    },
     resize() {},
     get state() { return state; },
     get hover() { return hover; },

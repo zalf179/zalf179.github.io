@@ -3,14 +3,9 @@ import { CSS3DRenderer, CSS3DObject } from 'three/addons/renderers/CSS3DRenderer
 import { CONFIG, CREDIT_TEXT } from './config.js';
 
 // ===========================================================================
-// The monitor screen: a real HTML page (CSS3DObject) locked to the display
-// quad. The world matrix is built from the 4 quad corners with makeBasis
-// (right/up/normal), so it is never derived from lookAt() or a normal-only
-// rotation. A matching depth-only plane ("hole") is written into the WebGL
-// scene: the DOM layer sits BENEATH the transparent WebGL canvas, the hole
-// writes depth slightly in front of the monitor's own display panel, so the
-// canvas is transparent over the glass (the HTML shows through) while the
-// frame, chair and keyboard correctly occlude the screen.
+// One live CSS3D HTML screen is used at every camera distance. A depth-tested
+// WebGL hole writes zero alpha over the display so CSS behind the canvas shows
+// through while regular scene geometry still occludes it.
 //
 // Because CSS3DRenderer works in CSS-pixel space while this is a metre-scale
 // scene, the CSS3DObject lives under a group scaled by CSS_SCALE_K and is
@@ -262,13 +257,19 @@ function computeTransform(S, params, geo) {
 }
 
 // ------------------------------------------------------------- factory
-export function createScreen({ webglScene, camera, onNeedsRender }) {
+export function createScreen({ webglScene, camera, layer, onNeedsRender }) {
   const S = CONFIG.screen;
-  const layer = document.getElementById('css3d-layer');
+  const screenTimeouts = new Set();
+  const later = (callback, delay) => {
+    const id = window.setTimeout(() => { screenTimeouts.delete(id); callback(); }, delay);
+    screenTimeouts.add(id);
+    return id;
+  };
   const geo = deriveGeometry(S);
   const params = initialParams(S);
 
-  // ---- CSS3D layer (beneath the transparent WebGL canvas) ----
+  // Keep the CSS3D renderer live even at free-look distance. The WebGL hole
+  // below exposes precisely this quad through the transparent canvas.
   const cssRenderer = new CSS3DRenderer();
   cssRenderer.setSize(window.innerWidth, window.innerHeight);
   const cssDom = cssRenderer.domElement;
@@ -317,18 +318,14 @@ export function createScreen({ webglScene, camera, onNeedsRender }) {
   const obj = new CSS3DObject(el);
   cssRoot.add(obj);
 
-  // Invisible depth-only plane matching the HTML footprint. Rendered first and
-  // slightly in front of the monitor's own display panel, it writes depth so
-  // the panel is not painted there and the transparent canvas reveals the DOM.
-  const hole = new THREE.Mesh(
-    new THREE.PlaneGeometry(1, 1),
-    new THREE.MeshBasicMaterial({
-      colorWrite: false, depthWrite: true, depthTest: true,
-      transparent: false, side: THREE.DoubleSide,
-    }),
-  );
-  hole.name = 'screen-hole';
-  hole.renderOrder = -1;
+  const screenMaterial = new THREE.MeshBasicMaterial({
+    color: 0x000000, opacity: 0, transparent: false, blending: THREE.NoBlending,
+    depthTest: true, depthWrite: true, side: THREE.FrontSide, fog: false, toneMapped: false,
+  });
+  const hole = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), screenMaterial);
+  hole.name = 'monitor-css3d-occlusion-hole';
+  hole.castShadow = false;
+  hole.receiveShadow = false;
   webglScene.add(hole);
 
   // ---- calibration debug: magenta quad outline + right/up/normal arrows ----
@@ -336,7 +333,7 @@ export function createScreen({ webglScene, camera, onNeedsRender }) {
   dbg.visible = false;
   webglScene.add(dbg);
   const outlineGeo = new THREE.BufferGeometry();
-  outlineGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(8), 3));
+  outlineGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(12), 3));
   const outline = new THREE.LineLoop(
     outlineGeo, new THREE.LineBasicMaterial({ color: 0xff00ff, depthTest: false }),
   );
@@ -354,13 +351,12 @@ export function createScreen({ webglScene, camera, onNeedsRender }) {
   function apply() {
     const t = computeTransform(S, params, geo);
     current = t;
-    // CSS3DObject (under cssRoot, with separate inset-derived width/height scales).
+    // CSS3D element and WebGL alpha hole use the same calibrated quad.
     obj.position.copy(t.center);
     obj.quaternion.copy(t.quaternion);
     obj.scale.set(t.scaleX, t.scaleY, t.scaleObj);
-    // Hole matches the HTML footprint exactly.
     hole.scale.set(t.contentW, t.contentH, 1);
-    hole.position.copy(t.center).addScaledVector(geo.normal, S.holeOffset);
+    hole.position.copy(t.center).addScaledVector(geo.normal, S.holeOffset + 0.001);
     hole.quaternion.copy(t.quaternion);
     // Debug outline + axis arrows.
     const hw = t.contentW / 2, hh = t.contentH / 2;
@@ -385,6 +381,7 @@ export function createScreen({ webglScene, camera, onNeedsRender }) {
 
   // ------------------------------------------------------------- state
   let active = INITIAL_APP;
+  let domInteractive = false;
   let switching = false;
   let switchUntil = 0;
   let onExit = null;
@@ -407,7 +404,7 @@ export function createScreen({ webglScene, camera, onNeedsRender }) {
     el.querySelector('.task-app-label').textContent = TITLES[id] || id;
     el.querySelectorAll('[data-page]').forEach((b) => b.classList.toggle('active', b.dataset.page === id));
     el.classList.add('switching');
-    window.setTimeout(() => el.classList.remove('switching'), 360);
+    later(() => el.classList.remove('switching'), 360);
     onNeedsRender && onNeedsRender();
   }
 
@@ -429,13 +426,14 @@ export function createScreen({ webglScene, camera, onNeedsRender }) {
     onNeedsRender && onNeedsRender();
   }
 
-  function setVisible() { /* always visible; kept for API compatibility */ }
+  function setVisible(v = true) { hole.visible = !!v; }
 
   function setInteractive(v) {
+    domInteractive = !!v;
     layer.classList.toggle('is-active', !!v);
     el.classList.toggle('interactive', !!v);
     el.style.pointerEvents = v ? 'auto' : 'none';
-    if (!v) el.querySelector('.body').scrollTop = 0;
+    layer.style.visibility = 'visible';
   }
 
   // Fade the whole panel 0..1 (used by the camera transition).
@@ -447,11 +445,11 @@ export function createScreen({ webglScene, camera, onNeedsRender }) {
   function boot() {
     el.classList.remove('off');
     el.classList.add('booted');
-    window.setTimeout(() => el.classList.remove('booted'), 620);
+    later(() => el.classList.remove('booted'), 620);
   }
   function powerOff() {
     el.classList.add('off');
-    window.setTimeout(() => { el.classList.remove('off'); onNeedsRender && onNeedsRender(); }, 300);
+    later(() => { el.classList.remove('off'); onNeedsRender && onNeedsRender(); }, 300);
   }
 
   // In-screen navigation + exit.
@@ -525,7 +523,7 @@ export function createScreen({ webglScene, camera, onNeedsRender }) {
     ].join('/');
   };
   updateClock();
-  window.setInterval(updateClock, 30000);
+  const clockTimer = window.setInterval(updateClock, 30000);
 
   function update(now) {
     if (switching && now >= switchUntil) { switching = false; el.classList.remove('switching'); }
@@ -636,8 +634,8 @@ export function createScreen({ webglScene, camera, onNeedsRender }) {
   }
 
   function logJSON() {
-    window.clearTimeout(logTimer);
-    logTimer = window.setTimeout(() => {
+    if (logTimer) window.clearTimeout(logTimer);
+    logTimer = later(() => {
       // eslint-disable-next-line no-console
       console.log('[screen] paste into CONFIG.screen in js/config.js:\n' + JSON.stringify(configBlock(), null, 2));
     }, 120);
@@ -686,10 +684,13 @@ export function createScreen({ webglScene, camera, onNeedsRender }) {
   window.addEventListener('keydown', onKey);
 
   function dispose() {
+    window.clearInterval(clockTimer);
+    for (const timer of screenTimeouts) window.clearTimeout(timer);
+    screenTimeouts.clear();
     window.removeEventListener('keydown', onKey);
     webglScene.remove(hole);
     hole.geometry.dispose();
-    hole.material.dispose();
+    screenMaterial.dispose();
     webglScene.remove(dbg);
     outline.geometry.dispose();
     outline.material.dispose();
@@ -704,7 +705,7 @@ export function createScreen({ webglScene, camera, onNeedsRender }) {
   if (new URLSearchParams(location.search).has('debug')) setCalib(true);
 
   return {
-    element: el, hole, object3D: obj,
+    element: el, hole, display: hole, object3D: obj,
     // World-space quad the DOM overlay is locked to.
     quad: { center: geo.center, right: geo.right, up: geo.up, normal: geo.normal },
     setActive, setVisible, setInteractive, boot, powerOff, update, render, resize, dispose, project, setBrightness,

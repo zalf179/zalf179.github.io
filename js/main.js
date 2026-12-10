@@ -2,56 +2,80 @@ import * as THREE from 'three';
 import { CONFIG, FEATURES } from './config.js';
 import {
   createRenderer, createCamera, createScene, setupEnvironment,
-  loadModel, loadPlantModel, measureBounds, resizeRenderer, setMaxAnisotropy,
+  loadModel, loadPlantModel, loadFieldModel, prepareField, measureBounds, resizeRenderer, setMaxAnisotropy,
   findMeshes, verifyScreenQuad, makeSurfaceDetailTexture,
 } from './scene.js';
 import { setupLights } from './lighting.js';
 import { createScreen } from './screen.js';
 import { createControls } from './controls.js';
 import { createInteraction } from './interaction.js';
-
-const canvas = document.getElementById('scene-canvas');
-const loaderEl = document.getElementById('loader');
-const loaderFill = document.getElementById('loader-fill');
-const loaderLabel = document.getElementById('loader-label');
-const errorEl = document.getElementById('scene-error');
-const hintEl = document.getElementById('hint');
+import { createWalk } from './walk.js';
 
 export const REDUCED = window.matchMedia
   ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
   : false;
 
 // ------------------------------------------------------------------- UI
-function setProgress(pct) {
-  if (loaderFill) loaderFill.classList.remove('indeterminate');
-  if (loaderFill) loaderFill.style.width = `${pct}%`;
-  if (loaderLabel) loaderLabel.textContent = `LOADING ${Math.round(pct)}%`;
+function setProgress(pct, elements) {
+  if (elements.loaderFill) elements.loaderFill.classList.remove('indeterminate');
+  if (elements.loaderFill) elements.loaderFill.style.width = `${pct}%`;
+  if (elements.loaderLabel) elements.loaderLabel.textContent = `LOADING ${Math.round(pct)}%`;
 }
-function setIndeterminateProgress() {
-  if (loaderFill) {
-    loaderFill.classList.add('indeterminate');
-    loaderFill.style.width = '30%';
+function setIndeterminateProgress(elements) {
+  if (elements.loaderFill) {
+    elements.loaderFill.classList.add('indeterminate');
+    elements.loaderFill.style.width = '30%';
   }
 }
-function fadeLoader() {
-  if (!loaderEl) return;
-  loaderEl.classList.add('done');
-  window.setTimeout(() => loaderEl.remove(), 700);
+function fadeLoader(elements) {
+  if (!elements.loaderEl) return;
+  elements.loaderEl.classList.add('ready');
+  if (elements.loaderLabel) elements.loaderLabel.textContent = 'BOOT COMPLETE';
+  if (elements.loaderPrompt) elements.loaderPrompt.hidden = false;
+  if (elements.loaderTouchPrompt) elements.loaderTouchPrompt.hidden = false;
+  elements.loaderEl.scrollTop = elements.loaderEl.scrollHeight;
 }
-function showError(message) {
+function showError(message, elements) {
   document.body.classList.add('no-webgl');
-  if (errorEl) {
-    errorEl.hidden = false;
-    const msg = errorEl.querySelector('[data-message]');
+  if (elements.errorEl) {
+    elements.errorEl.hidden = false;
+    const msg = elements.errorEl.querySelector('[data-message]');
     if (msg) msg.textContent = message;
   }
-  if (loaderEl) loaderEl.classList.add('done');
+  if (elements.loaderEl) elements.loaderEl.classList.add('done');
 }
 function webglAvailable() {
   try {
     const c = document.createElement('canvas');
     return !!(window.WebGLRenderingContext && (c.getContext('webgl2') || c.getContext('webgl')));
   } catch { return false; }
+}
+
+function disposeRoots(roots) {
+  const geometries = new Set();
+  const materials = new Set();
+  const textures = new Set();
+  const inspect = (value) => {
+    if (value?.isTexture) textures.add(value);
+    else if (Array.isArray(value)) value.forEach(inspect);
+    else if (value && typeof value === 'object') {
+      for (const child of Object.values(value)) {
+        if (child?.isTexture) textures.add(child);
+      }
+    }
+  };
+  for (const root of roots.filter(Boolean)) root.traverse((object) => {
+    if (object.geometry) geometries.add(object.geometry);
+    if (object.material) {
+      for (const material of Array.isArray(object.material) ? object.material : [object.material]) {
+        materials.add(material);
+        for (const value of Object.values(material)) inspect(value);
+      }
+    }
+  });
+  for (const texture of textures) texture.dispose();
+  for (const material of materials) material.dispose();
+  for (const geometry of geometries) geometry.dispose();
 }
 
 function createCoffeeEffect(scene, cup, camera) {
@@ -292,11 +316,21 @@ function createCoffeeEffect(scene, cup, camera) {
 }
 
 // ------------------------------------------------------------------- boot
-async function boot() {
+async function boot(elements, lifecycle) {
+  let freeOrbit = false;
+  let infoOn = false;
+  const { canvas, loaderEl, loaderFill, loaderLabel, errorEl, hintEl, css3dLayer, backBtn, walkBtn, walkCrosshair, walkHelp } = elements;
+  const { addCleanup, addEventListener, setTimeout: setLifeTimeout, setInterval: setLifeInterval, requestFrame, isDisposed } = lifecycle;
   if (!canvas) return;
 
+  addEventListener(window, 'keydown', (event) => {
+    if (event.key !== 'Enter' || !loaderEl?.classList.contains('ready')) return;
+    event.preventDefault();
+    loaderEl.classList.add('done');
+  });
+
   if (!webglAvailable()) {
-    showError('WebGL is not available on this device, so the 3D scene cannot render. The full portfolio is shown as plain text instead.');
+    showError('WebGL is not available on this device, so the 3D scene cannot render. The full portfolio is shown as plain text instead.', elements);
     return;
   }
 
@@ -305,13 +339,19 @@ async function boot() {
     renderer = createRenderer(canvas);
   } catch (err) {
     console.error('Renderer init failed:', err);
-    showError('Could not initialise WebGL. The full portfolio is shown as plain text instead.');
+    showError('Could not initialise WebGL. The full portfolio is shown as plain text instead.', elements);
     return;
   }
+  addCleanup(() => renderer.dispose());
 
   setMaxAnisotropy(renderer.capabilities.getMaxAnisotropy());
 
   const scene = createScene();
+  addCleanup(() => {
+    disposeRoots([scene]);
+    if (scene.background?.isTexture) scene.background.dispose();
+    if (scene.environment && scene.environment !== scene.background) scene.environment.dispose();
+  });
   const camera = createCamera(window.innerWidth / Math.max(window.innerHeight, 1));
 
   // Free-look framing: a 3/4 view from the front-right of the desk.
@@ -327,17 +367,27 @@ async function boot() {
     markDirty: () => { dirty = true; },
   };
   window.__zally = app;
+  addCleanup(() => { if (window.__zally === app) delete window.__zally; });
 
   let dirty = true;
 
-  window.addEventListener('resize', () => {
+  const onResize = () => {
     resizeRenderer(renderer, camera);
+    if (app.lights?.key) {
+      const mapSize = window.innerWidth < CONFIG.mobileWidth ? CONFIG.shadows.mobileMapSize : CONFIG.shadows.mapSize;
+      if (app.lights.key.shadow.mapSize.width !== mapSize) {
+        app.lights.key.shadow.map?.dispose();
+        app.lights.key.shadow.map = null;
+        app.lights.key.shadow.mapSize.set(mapSize, mapSize);
+      }
+    }
     if (app.screen) app.screen.resize(window.innerWidth, window.innerHeight);
     if (app.interaction) app.interaction.resize();
     dirty = true;
-  });
-  window.addEventListener('orientationchange', () => {
-    window.setTimeout(() => {
+  };
+  addEventListener(window, 'resize', onResize);
+  addEventListener(window, 'orientationchange', () => {
+    setLifeTimeout(() => {
       resizeRenderer(renderer, camera);
       if (app.screen) app.screen.resize(window.innerWidth, window.innerHeight);
       if (app.interaction) app.interaction.resize();
@@ -348,32 +398,36 @@ async function boot() {
   const manager = new THREE.LoadingManager();
   manager.onError = (url) => console.error('Asset load error:', url);
 
-  setupEnvironment(scene, renderer);
+  const skyReady = setupEnvironment(scene, renderer);
+  skyReady.then((texture) => { if (isDisposed()) texture.dispose(); });
 
   try {
     let deskLoaded = 0;
     let deskTotal = 0;
     let plantLoaded = 0;
     let plantTotal = 0;
+    let fieldLoaded = 0;
+    let fieldTotal = 0;
 
     const updateProgress = () => {
-      const total = deskTotal + plantTotal;
+      if (isDisposed()) return;
+      const total = deskTotal + plantTotal + fieldTotal;
       if (total > 0) {
-        const loaded = deskLoaded + plantLoaded;
-        setProgress(Math.min(90, (loaded / total) * 90));
+        const loaded = deskLoaded + plantLoaded + fieldLoaded;
+        setProgress(Math.min(90, (loaded / total) * 90), elements);
       } else {
-        setIndeterminateProgress();
+        setIndeterminateProgress(elements);
       }
     };
 
-    const [{ gltf, report }, plant] = await Promise.all([
+    const loadedAssets = await Promise.all([
       loadModel(manager, (event) => {
         if (event.total > 0) {
           deskLoaded = event.loaded;
           deskTotal = event.total;
           window.__portfolioModelBytes = (deskTotal || 0) + (plantTotal || 0);
           updateProgress();
-        } else setIndeterminateProgress();
+        } else if (!isDisposed()) setIndeterminateProgress(elements);
       }),
       loadPlantModel(manager, (event) => {
         if (event.total > 0) {
@@ -383,8 +437,21 @@ async function boot() {
           updateProgress();
         }
       }),
+      loadFieldModel(manager, (event) => {
+        if (event.total > 0) {
+          fieldLoaded = event.loaded;
+          fieldTotal = event.total;
+          updateProgress();
+        }
+      }),
+      skyReady,
     ]);
-    setProgress(90);
+    const [{ gltf, report }, plant, field] = loadedAssets;
+    if (isDisposed()) {
+      disposeRoots([gltf.scene || gltf.scenes[0], plant, field]);
+      return;
+    }
+    setProgress(90, elements);
     const model = gltf.scene || gltf.scenes[0];
     scene.add(model);
     if (FEATURES.roomStoryProps && plant) {
@@ -398,6 +465,7 @@ async function boot() {
       object.castShadow = CONFIG.shadows.enabled;
       object.receiveShadow = CONFIG.shadows.enabled;
       if (/^Chair_Chair_/i.test(object.name)) {
+        object.position.y += CONFIG.field.chairLift;
         const materials = Array.isArray(object.material) ? object.material : [object.material];
         for (const material of materials) {
           if (!material || !('roughness' in material)) continue;
@@ -410,9 +478,12 @@ async function boot() {
     });
 
     const bounds = measureBounds(model);
-    const lights = setupLights(scene, bounds);
+    const fieldScene = prepareField(field, model, bounds);
+    scene.add(fieldScene.root);
+    const lights = setupLights(scene, bounds, fieldScene.ground);
 
     app.model = model;
+    app.field = fieldScene;
     app.bounds = bounds;
     app.meshes = findMeshes(model);
     app.coffee = createCoffeeEffect(scene, app.meshes.get(CONFIG.coffee.cupMesh), camera);
@@ -421,8 +492,9 @@ async function boot() {
     lights.lamp.setOn(1);
 
       // CSS3D monitor screen (real HTML on the display quad).
-    const screen = createScreen({ webglScene: scene, camera, onNeedsRender: () => { dirty = true; } });
+    const screen = createScreen({ webglScene: scene, camera, layer: css3dLayer, onNeedsRender: () => { dirty = true; } });
     app.screen = screen;
+    addCleanup(() => screen.dispose());
     if (screen.hole) {
       screen.hole.castShadow = false;
       screen.hole.receiveShadow = false;
@@ -436,12 +508,23 @@ async function boot() {
       camera, domElement: canvas, reduced: REDUCED,
       onChange: () => { dirty = true; },
     });
+    addCleanup(() => app.controls.dispose());
+
+    const walk = createWalk({
+      camera, canvas, orbitControls: app.controls, model, ground: fieldScene.ground,
+      deskBounds: bounds, monitor: app.meshes.get('Monitor_Monitor_0'), screenHole: screen.hole,
+      button: walkBtn, crosshair: walkCrosshair, helpPanel: walkHelp,
+    });
+    app.walk = walk;
+    addCleanup(() => walk.dispose());
 
       // Hover / click the computer -> fly to the screen; interactive screen.
     app.interaction = createInteraction({
-      canvas, camera, scene, screen, controls: app.controls, lights, meshes: app.meshes,
+      canvas, camera, scene, screen, controls: app.controls, lights, meshes: app.meshes, walk,
       reduced: REDUCED, onNeedsRender: () => { dirty = true; },
+      backBtn, hintEl, addCleanup, addEventListener, setTimeout: setLifeTimeout, requestFrame,
     });
+    addCleanup(() => app.interaction.dispose());
 
     console.log(
       `[scene] loaded · ${report.textures} textures` +
@@ -454,9 +537,9 @@ async function boot() {
     }
 
     let compileProgress = 90;
-    const compileTicker = window.setInterval(() => {
+    const compileTicker = setLifeInterval(() => {
       compileProgress = Math.min(99, compileProgress + 0.35);
-      setProgress(compileProgress);
+      setProgress(compileProgress, elements);
     }, 80);
     try {
       if (renderer.compileAsync) await renderer.compileAsync(scene, camera);
@@ -467,16 +550,18 @@ async function boot() {
     } finally {
       window.clearInterval(compileTicker);
     }
+    if (isDisposed()) return;
     reportLoadMetrics(params.has('debug'));
-    setProgress(100);
-    fadeLoader();
+    setProgress(100, elements);
+    fadeLoader(elements);
     dirty = true;
   } catch (err) {
+    if (isDisposed()) return;
     console.error('Scene load failed:', err);
     if (window.__showPortfolioLoadError) {
       window.__showPortfolioLoadError('The 3D scene could not be loaded. Check your connection and try again.');
     } else {
-      showError('The 3D scene could not be loaded. The full portfolio is shown as plain text instead.');
+      showError('The 3D scene could not be loaded. The full portfolio is shown as plain text instead.', elements);
     }
   }
 
@@ -487,21 +572,23 @@ async function boot() {
       window.removeEventListener('pointerdown', hideHint);
       window.removeEventListener('wheel', hideHint);
     };
-    window.addEventListener('pointerdown', hideHint, { passive: true });
-    window.addEventListener('wheel', hideHint, { passive: true });
+    addEventListener(window, 'pointerdown', hideHint, { passive: true });
+    addEventListener(window, 'wheel', hideHint, { passive: true });
+    addCleanup(() => {
+      window.removeEventListener('pointerdown', hideHint);
+      window.removeEventListener('wheel', hideHint);
+    });
   }
 
   // ------------------------------------------------------------ debug
   // D = toggle unlimited free orbit (tuning). V = verify the screen quad.
-  let freeOrbit = false;
-  let infoOn = false;
   function enableDebugInfo() {
     infoOn = true;
     app.debug = true;
     console.log('[debug] info logging ON — press D for unlimited orbit, V to verify screen quad.');
   }
 
-  window.addEventListener('keydown', (e) => {
+  const onDebugKey = (e) => {
     const key = e.key.toLowerCase();
     if (key === 'd') {
       freeOrbit = !freeOrbit;
@@ -523,7 +610,8 @@ async function boot() {
       if (d > 0.02) console.warn('[verify] WARNING: hardcoded screen quad may have drifted.');
       return;
     }
-  });
+  };
+  addEventListener(window, 'keydown', onDebugKey);
 
   // ------------------------------------------------------------ loop
   let last = performance.now();
@@ -531,11 +619,15 @@ async function boot() {
   let perfLast = performance.now();
 
   function loop() {
-    requestAnimationFrame(loop);
+    if (isDisposed()) return;
+    requestFrame(loop);
     if (document.hidden) { last = performance.now(); return; }
 
     const now = performance.now();
+    const deltaSeconds = Math.min(Math.max((now - last) / 1000, 0), 0.05);
     last = now;
+
+    if (app.walk?.update(now, deltaSeconds)) dirty = true;
 
     if (app.controls) { if (app.controls.update(now)) dirty = true; }
 
@@ -544,6 +636,10 @@ async function boot() {
     if (app.screen) { if (app.screen.update(now)) dirty = true; }
 
     if (app.coffee?.update(now)) dirty = true;
+    if (app.field) {
+      app.field.update(now / 1000);
+      dirty = true;
+    }
     if (dirty) {
       renderer.render(scene, camera);
       // CSS camera updated in the SAME frame as the WebGL one, so the DOM
@@ -589,14 +685,58 @@ function reportLoadMetrics(debug) {
   );
 }
 
-export function start() {
-  return new Promise((resolve) => {
-    const run = () => boot().then(resolve, (error) => {
-      console.error('Startup failed:', error);
-      if (window.__showPortfolioLoadError) window.__showPortfolioLoadError('Startup failed. Check your connection and try again.');
-      resolve();
-    });
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run, { once: true });
-    else run();
+export function mountPortfolio(elements) {
+  let disposed = false;
+  const cleanups = [];
+  const timers = new Set();
+  const intervals = new Set();
+  const frames = new Set();
+  const addCleanup = (cleanup) => {
+    if (disposed) cleanup();
+    else cleanups.push(cleanup);
+  };
+  const lifecycle = {
+    addCleanup,
+    addEventListener(target, type, listener, options) {
+      target.addEventListener(type, listener, options);
+      addCleanup(() => target.removeEventListener(type, listener, options));
+    },
+    isDisposed: () => disposed,
+    requestFrame(callback) {
+      let id = 0;
+      id = requestAnimationFrame((now) => { frames.delete(id); if (!disposed) callback(now); });
+      frames.add(id);
+      return id;
+    },
+    setTimeout(callback, delay) {
+      const id = window.setTimeout(() => { timers.delete(id); if (!disposed) callback(); }, delay);
+      timers.add(id);
+      return id;
+    },
+    setInterval(callback, delay) {
+      const id = window.setInterval(() => { if (!disposed) callback(); }, delay);
+      intervals.add(id);
+      return id;
+    },
+  };
+  const ready = boot(elements, lifecycle).catch((error) => {
+    if (disposed) return;
+    console.error('Startup failed:', error);
+    if (window.__showPortfolioLoadError) window.__showPortfolioLoadError('Startup failed. Check your connection and try again.');
+    else showError('Startup failed. Check your connection and try again.', elements);
   });
+  return {
+    ready,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const id of frames) cancelAnimationFrame(id);
+      for (const id of timers) window.clearTimeout(id);
+      for (const id of intervals) window.clearInterval(id);
+      for (const cleanup of cleanups.reverse()) {
+        try { cleanup(); } catch (error) { console.warn('Scene cleanup failed:', error); }
+      }
+      document.body.classList.remove('walk-active', 'no-webgl');
+    },
+  };
 }

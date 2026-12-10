@@ -1,11 +1,9 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { CONFIG, FEATURES, QUALITY } from './config.js';
+import { CONFIG, QUALITY } from './config.js';
 
-// Renderer: SRGB output, ACES tone mapping, capped pixel ratio, transparent
-// canvas so the CSS3D screen can remain visible beneath the WebGL scene.
+// Renderer: SRGB output, ACES tone mapping and a capped pixel ratio.
 export function createRenderer(canvas) {
   const renderer = new THREE.WebGLRenderer({
     canvas,
@@ -16,8 +14,8 @@ export function createRenderer(canvas) {
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = CONFIG.renderer.toneMappingExposure;
-  renderer.shadowMap.enabled = CONFIG.shadows.enabled;
-  if (CONFIG.shadows.enabled) renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.setClearColor(CONFIG.renderer.clearColor, CONFIG.renderer.clearAlpha);
   return renderer;
 }
@@ -28,81 +26,167 @@ export function createCamera(aspect) {
 
 export function createScene() {
   const scene = new THREE.Scene();
-  scene.background = null; // CSS room-tone color shows through the alpha canvas
-  const f = CONFIG.environment.fog;
-  scene.fog = new THREE.Fog(CONFIG.room.backgroundColor, f.near, f.far);
+  scene.background = new THREE.Color(0x9fc9ec);
+  const fog = CONFIG.environment.fog;
+  scene.fog = new THREE.Fog(fog.color, fog.near, fog.far);
   return scene;
 }
 
-// PMREM + RoomEnvironment: low-intensity IBL for believable PBR reflections.
+// Equirectangular daylight sky doubles as the scene's image-based environment.
 export function setupEnvironment(scene, renderer) {
-  const R = CONFIG.room;
-  const surfaceDetail = FEATURES.surfaceDetail ? makeSurfaceDetailTexture(96) : null;
-  const floorDetail = surfaceDetail && surfaceDetail.clone();
-  if (floorDetail) {
-    floorDetail.wrapS = floorDetail.wrapT = THREE.RepeatWrapping;
-    floorDetail.repeat.set(18, 18);
-    floorDetail.needsUpdate = true;
-  }
-  const wallDetail = surfaceDetail && surfaceDetail.clone();
-  if (wallDetail) {
-    wallDetail.wrapS = wallDetail.wrapT = THREE.RepeatWrapping;
-    wallDetail.repeat.set(5, 3);
-    wallDetail.needsUpdate = true;
-  }
-  const floor = new THREE.Mesh(
-    new THREE.PlaneGeometry(R.floorSize, R.floorSize),
-    new THREE.MeshStandardMaterial({
-      color: R.floorColor, roughness: R.floorRoughness, roughnessMap: floorDetail || null,
-      bumpMap: floorDetail || null, bumpScale: 0.012,
-    }),
-  );
-  floor.name = 'room-floor';
-  floor.rotation.x = -Math.PI / 2;
-  floor.position.y = 0;
-  floor.receiveShadow = true;
-  scene.add(floor);
-
-  const wall = new THREE.Mesh(
-    new THREE.PlaneGeometry(R.wallWidth, R.wallHeight),
-    new THREE.MeshStandardMaterial({
-      color: R.wallColor, roughness: R.wallRoughness, roughnessMap: wallDetail || null,
-      bumpMap: wallDetail || null, bumpScale: 0.006,
-    }),
-  );
-  wall.name = 'room-back-wall';
-  wall.position.set(0, R.wallHeight / 2, R.wallZ);
-  wall.receiveShadow = true;
-  scene.add(wall);
-
-  // Side walls close the room around the desk while staying beyond the
-  // free-look orbit. Their inner faces point toward the center of the room.
-  const sideGeometry = new THREE.PlaneGeometry(R.sideWallDepth, R.wallHeight);
-  const sideMaterial = new THREE.MeshStandardMaterial({
-    color: R.wallColor, roughness: R.wallRoughness, roughnessMap: wallDetail || null,
-    bumpMap: wallDetail || null, bumpScale: 0.006,
-    side: THREE.DoubleSide,
+  return new Promise((resolve, reject) => {
+    new THREE.TextureLoader().load(CONFIG.assets.sky, (texture) => {
+      texture.mapping = THREE.EquirectangularReflectionMapping;
+      texture.colorSpace = THREE.SRGBColorSpace;
+      texture.anisotropy = _maxAniso;
+      texture.needsUpdate = true;
+      scene.background = texture;
+      scene.environment = texture;
+      resolve(texture);
+    }, undefined, reject);
   });
-  for (const [name, x, rotationY] of [
-    ['left', -R.sideWallX, Math.PI / 2],
-    ['right', R.sideWallX, -Math.PI / 2],
-  ]) {
-    const sideWall = new THREE.Mesh(sideGeometry, sideMaterial);
-    sideWall.name = `room-${name}-wall`;
-    sideWall.rotation.y = rotationY;
-    sideWall.position.set(x, R.wallHeight / 2, (R.sideWallFrontZ + R.wallZ) / 2);
-    sideWall.receiveShadow = true;
-    scene.add(sideWall);
-  }
+}
 
-  if (FEATURES.roomStoryProps) addRoomStoryProps(scene, R);
+// The uploaded field bundle includes a duplicate desk. Keep only its terrain,
+// rocks, flowers and instanced grass; the interactive desk remains the primary GLB.
+function applyWindShader(material, shaders) {
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uFieldTime = { value: 0 };
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <common>', '#include <common>\nuniform float uFieldTime;',
+    );
+    shader.vertexShader = shader.vertexShader.replace('#include <project_vertex>', `
+      #include <project_vertex>
+      #ifdef USE_INSTANCING
+        vec3 fieldInstanceWorld = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+      #else
+        vec3 fieldInstanceWorld = (modelMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+      #endif
+      float fieldHeight = max(position.y, 0.0);
+      float fieldPhase = dot(fieldInstanceWorld.xz, vec2(0.73, 1.17));
+      float fieldSway = sin(uFieldTime * 1.6 + fieldPhase) * fieldHeight * fieldHeight * 0.028;
+      vec3 fieldWindWorld = vec3(1.0, 0.0, 0.28) * fieldSway;
+      gl_Position += projectionMatrix * viewMatrix * vec4(fieldWindWorld, 0.0);
+    `);
+    shaders.push(shader);
+  };
+  material.customProgramCacheKey = () => `field-wind-${material.name || material.type}`;
+  material.needsUpdate = true;
+}
 
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  pmrem.compileEquirectangularShader();
-  const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-  scene.environment = envTex;
-  pmrem.dispose();
-  return envTex;
+function varyGroundMaterial(material) {
+  material.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vFieldGroundWorld;');
+    shader.vertexShader = shader.vertexShader.replace('#include <begin_vertex>', `
+      #include <begin_vertex>
+      vFieldGroundWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;
+    `);
+    shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `
+      #include <common>
+      varying vec3 vFieldGroundWorld;
+      float fieldGroundHash(vec2 p) {
+        p = fract(p * vec2(127.1, 311.7));
+        p += dot(p, p + 34.5);
+        return fract(p.x * p.y);
+      }
+      float fieldGroundNoise(vec2 p) {
+        vec2 i = floor(p), f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(fieldGroundHash(i), fieldGroundHash(i + vec2(1.0, 0.0)), f.x),
+                   mix(fieldGroundHash(i + vec2(0.0, 1.0)), fieldGroundHash(i + vec2(1.0)), f.x), f.y);
+      }
+    `);
+    shader.fragmentShader = shader.fragmentShader.replace('#include <color_fragment>', `
+      #include <color_fragment>
+      float fieldPatch = fieldGroundNoise(vFieldGroundWorld.xz * 1.35);
+      float fieldGrain = fieldGroundNoise(vFieldGroundWorld.xz * 7.0);
+      diffuseColor.rgb *= mix(0.80, 1.16, fieldPatch * 0.78 + fieldGrain * 0.22);
+    `);
+  };
+  material.customProgramCacheKey = () => 'field-ground-variation-v1';
+  material.needsUpdate = true;
+}
+
+// Strip the duplicate desk packed into the field asset, keep its terrain, rocks
+// and flowers, and reserve wind-casting grass instances near the desk only.
+export function prepareField(root, deskModel, deskBounds) {
+  const deskScale = deskModel.scale;
+  const duplicateDeskNodes = [];
+  root.traverse((obj) => {
+    if (/^(Meja_Komputer|Desk_|Chair_|Computer_|Cup_|DeskLamp_|Keyboard_|Loudspeaker|Monitor_|Mouse_|StationeryCup_)/i.test(obj.name)) duplicateDeskNodes.push(obj);
+  });
+  for (const obj of duplicateDeskNodes) if (obj.parent) obj.parent.remove(obj);
+  root.scale.copy(deskScale);
+  root.position.set(-0.027 * deskScale.x, CONFIG.field.groundY * deskScale.y, 0.53 * deskScale.z);
+  root.updateMatrixWorld(true);
+
+  const center = deskBounds.getCenter(new THREE.Vector3());
+  const shadowRadius = CONFIG.field.grassShadowRadius;
+  const mobile = window.innerWidth < CONFIG.mobileWidth;
+  const shaders = [];
+  const shadowCopies = [];
+  let ground = null;
+  root.traverse((obj) => {
+    if (!obj.isMesh) return;
+    obj.receiveShadow = true;
+    obj.castShadow = true;
+    const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+    if (obj.name === 'Tanah' || materials.some((m) => m?.name === 'web_tanah')) {
+      ground = obj;
+      obj.castShadow = false;
+      for (const material of materials) if (material) varyGroundMaterial(material);
+    }
+    if (!obj.isInstancedMesh) return;
+
+    const grass = materials.some((m) => m && m.name.startsWith('web_hijau'));
+    const windMaterials = materials.filter((m) => m && /^(web_hijau|Kuning|Putih|Batang)/.test(m.name));
+    if (grass && mobile) obj.count = Math.floor(obj.count * 0.4);
+    if (grass) {
+      obj.raycast = () => {};
+      obj.castShadow = false;
+      obj.receiveShadow = true;
+      const positions = [];
+      const instance = new THREE.Matrix4();
+      const worldPosition = new THREE.Vector3();
+      for (let i = 0; i < obj.count; i++) {
+        obj.getMatrixAt(i, instance);
+        worldPosition.setFromMatrixPosition(instance).applyMatrix4(obj.matrixWorld);
+        const dx = worldPosition.x - center.x, dz = worldPosition.z - center.z;
+        if (dx * dx + dz * dz <= shadowRadius * shadowRadius) positions.push(instance.clone());
+      }
+      if (positions.length) {
+        const shadowMesh = new THREE.InstancedMesh(
+          obj.geometry,
+          new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false }),
+          positions.length,
+        );
+        shadowMesh.name = `${obj.name}-near-shadow`;
+        shadowMesh.position.copy(obj.position);
+        shadowMesh.quaternion.copy(obj.quaternion);
+        shadowMesh.scale.copy(obj.scale);
+        shadowMesh.castShadow = true;
+        shadowMesh.receiveShadow = false;
+        shadowMesh.customDepthMaterial = new THREE.MeshDepthMaterial({
+          depthPacking: THREE.RGBADepthPacking,
+          side: THREE.DoubleSide,
+        });
+        applyWindShader(shadowMesh.customDepthMaterial, shaders);
+        positions.forEach((matrix, index) => shadowMesh.setMatrixAt(index, matrix));
+        shadowMesh.instanceMatrix.needsUpdate = true;
+        shadowCopies.push({ parent: obj.parent, mesh: shadowMesh });
+      }
+    } else {
+      obj.receiveShadow = true;
+      obj.castShadow = true;
+    }
+    for (const material of windMaterials) applyWindShader(material, shaders);
+  });
+  for (const copy of shadowCopies) copy.parent.add(copy.mesh);
+  root.updateMatrixWorld(true);
+  return {
+    root, ground, shaders, shadowGrassCount: shadowCopies.reduce((sum, copy) => sum + copy.mesh.count, 0),
+    update(time) { for (const shader of shaders) shader.uniforms.uFieldTime.value = time; },
+  };
 }
 
 function addRoomStoryProps(scene, room) {
@@ -258,6 +342,18 @@ export function loadPlantModel(manager, onProgress) {
         resolve(null);
       },
     );
+  });
+}
+
+export function loadFieldModel(manager, onProgress) {
+  return new Promise((resolve, reject) => {
+    const loader = new GLTFLoader(manager);
+    loader.setMeshoptDecoder(MeshoptDecoder);
+    loader.load(CONFIG.assets.field, (gltf) => {
+      const root = gltf.scene || gltf.scenes[0];
+      processTextures(root);
+      resolve(root);
+    }, onProgress, reject);
   });
 }
 

@@ -23,7 +23,7 @@ export const QUALITY = {
   mode: 'auto', // 'auto' | 'high' | 'low'
   deviceTier: 'auto', // resolved at runtime: 'auto' | 'low'
   pixelRatioCap: 2,
-  mobilePixelRatioCap: 1.25,
+  mobilePixelRatioCap: 1.5,
   adaptiveTargetFps: 40,
 };
 
@@ -40,16 +40,17 @@ export const FEATURES = {
 
 export const CONFIG = {
   assets: {
-    // Repo-root file; relative path so it works on the github.io subpath.
-    model: 'computer_desk-opt.glb',
-    plant: 'simple_pot_and_plant.glb',
+    model: '/computer_desk-opt.glb',
+    plant: '/simple_pot_and_plant.glb',
+    field: '/ladang_meja.glb',
+    sky: '/langit.jpg',
   },
 
   renderer: {
     antialias: true,
     pixelRatioCap: 1.5,
-    toneMappingExposure: 1.05,
-    // Transparent canvas lets the CSS room-tone color show through.
+    toneMappingExposure: 1.18,
+  // Opaque outdoor scene background is supplied by the equirectangular sky.
     clearColor: 0x05070a,
     clearAlpha: 0,
   },
@@ -57,12 +58,18 @@ export const CONFIG = {
   shadows: {
     enabled: true,
     mapSize: 2048,
-    groundingMapSize: 1024,
-    groundingColor: 0xffead7,
-    groundingIntensity: 0.25,
-    bias: -0.0005,
-    normalBias: 0.02,
-    radius: 3,
+    mobileMapSize: 1024,
+    bias: -0.00025,
+    normalBias: 0.035,
+    radius: 4,
+  },
+
+  field: {
+    // The terrain mesh is at y=0. The desk feet bottom at -0.0013 m;
+    // raise the field and chair slightly so both the desk and casters touch.
+    groundY: -0.0013,
+    chairLift: 0.03255,
+    grassShadowRadius: 2.8,
   },
 
   room: {
@@ -95,15 +102,9 @@ export const CONFIG = {
   // Lights are entirely ours: the glb ships with none. Values are a starting
   // mood ("a lit corner of a dark room").
   lights: {
-    hemi: { sky: 0x9fb4d6, ground: 0x14100c, intensity: 0.2 },
-    key: { color: 0xffe9cf, intensity: 2.4, position: [-2.1, 2.6, 2.2] },
-    fill: { color: 0x9fc2ff, intensity: 0.14, position: [2.4, 1.2, 2.6] },
-    // Faint cool rim from behind/above the chair so its silhouette reads
-    // against the dark background without lifting the whole scene.
-    rim: { color: 0x88b4ff, intensity: 0.5, position: [0.15, 2.3, 3.0], target: [0.0, 0.95, 0.72] },
-    // Cool photons spilling off the monitor onto the desk/keyboard.
-    screenSpill: { color: 0x63d0ff, intensity: 0.7, distance: 1.6 },
-    windowFill: { color: 0x94c9ff, intensity: 0.48, distance: 7, position: [-4.25, 2.8, 0.15] },
+    hemi: { sky: 0xb9d9f1, ground: 0x626c46, intensity: 0.42 },
+    key: { color: 0xffe6c4, intensity: 2.8, offset: [-3.8, 2.8, -3.2] },
+    screenSpill: { color: 0x9ccfff, intensity: 0.1, distance: 1.6 },
   },
 
   // Warm desk lamp. The emitter and aim values are world-space nudges from the
@@ -194,7 +195,7 @@ export const CONFIG = {
   },
 
   environment: {
-    fog: { near: 3.2, far: 10.5 },
+    fog: { color: 0x9bc5e0, near: 15, far: 48 },
     // Soft baked contact-shadow blobs that supplement the real-time shadows.
     contactShadow: { opacity: 0.24, y: 0.003 },
   },
@@ -229,7 +230,7 @@ export const CONFIG = {
     minDistance: 1.2,
     maxDistance: 3.5,
     minPolar: 0.35,             // never fully top-down
-    maxPolar: 1.45,             // never below the floor
+    maxPolar: 1.45,             // never below the ground
     azimuth: [-20, 95],         // degrees; front-left .. right side (no empty back)
     idleDelay: 4.0,             // seconds of stillness before the slow sway
     autoRotateSpeed: 0.35,
